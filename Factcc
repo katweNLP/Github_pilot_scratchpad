@@ -1,0 +1,180 @@
+"""
+This script reads a JSON file containing examples with a source document,
+a reference summary and system‑generated summaries (before and after fine‑tuning),
+computes factual consistency and faithfulness scores for each summary and
+augments the JSON with those scores.  Two metrics are used:
+
+1. FactCC – a BERT‑based classifier trained to predict whether a
+   candidate summary is factual with respect to the source.  The model
+   published on the Hugging Face Hub under the identifier
+   ``manueldeprada/FactCC`` is loaded via the ``transformers`` library.
+   The score is reported as the probability (after softmax) of the ``factual``
+   class for each (source, summary) pair.  The FactCC paper proposes a
+   weakly‑supervised, model‑based approach for verifying factual consistency,
+   training on synthetic data and learning to predict whether a summary
+   remains factually consistent with the original document:contentReference[oaicite:2]{index=2}.
+
+2. FEQA – a question‑answering based metric that measures how well the
+   information in a summary is supported by the source document.  Because the
+   original FEQA implementation depends on several heavy components, this
+   script leverages the open‑source ``questeval`` library as a drop‑in
+   alternative.  QuestEval asks and answers questions on the source and
+   hypothesis and returns a per‑example score in the range 0–1 (higher is
+   better).  The library can operate with or without reference summaries and
+   exposes a simple API:contentReference[oaicite:3]{index=3}.
+
+The input JSON file should contain a list of records.  Each record is
+expected to have at least the following keys:
+
+* ``"text"`` – the original source document or passage.
+* ``"reference"`` – the reference (gold) summary.
+* ``"generated_before"`` – the system summary before fine‑tuning.
+* ``"generated_after"`` – the system summary after fine‑tuning.
+
+Additional fields are preserved.  The script adds four new fields to
+each record:
+
+* ``factcc_before`` – FactCC score for the pre‑fine‑tuning summary.
+* ``feqa_before`` – FEQA score for the pre‑fine‑tuning summary.
+* ``factcc_after`` – FactCC score for the post‑fine‑tuning summary.
+* ``feqa_after`` – FEQA score for the post‑fine‑tuning summary.
+"""
+
+import argparse
+import json
+import os
+from typing import List, Dict, Any
+
+import torch
+from transformers import BertTokenizer, BertForSequenceClassification
+
+# QuestEval is used here as a proxy for FEQA.  It performs question
+# generation and answering to compare a summary against the source and
+# optionally references.  If questeval is not installed, the script
+# raises an ImportError with instructions.
+try:
+    from questeval.questeval_metric import QuestEval
+except ImportError as exc:
+    raise ImportError(
+        "QuestEval is required for FEQA scoring but is not installed. "
+        "Please install it with `pip install questeval` and ensure your environment "
+        "has access to the internet to download the underlying models."
+    ) from exc
+
+def load_models(model_name: str = "manueldeprada/FactCC", use_cuda: bool = False):
+    """Load the FactCC classifier and QuestEval metric."""
+    tokenizer = BertTokenizer.from_pretrained(model_name)
+    classifier = BertForSequenceClassification.from_pretrained(model_name)
+    classifier.eval()
+    if use_cuda and torch.cuda.is_available():
+        classifier.to("cuda")
+    # Instantiate QuestEval in summarization mode.  When task="summarization"
+    # QuestEval applies a weighter to focus on important facts:contentReference[oaicite:4]{index=4}.
+    questeval = QuestEval(task="summarization", no_cuda=not use_cuda)
+    return tokenizer, classifier, questeval
+
+def compute_factcc_score(
+    classifier: BertForSequenceClassification,
+    tokenizer: BertTokenizer,
+    source: str,
+    summary: str,
+) -> float:
+    """Compute the FactCC factuality probability for a (source, summary) pair."""
+    inputs = tokenizer(
+        source,
+        summary,
+        max_length=512,
+        padding="max_length",
+        truncation=True,
+        return_tensors="pt",
+    )
+    with torch.no_grad():
+        logits = classifier(**inputs).logits
+    probs = torch.softmax(logits, dim=-1)
+    factual_prob = probs[0, 1].item()
+    return float(factual_prob)
+
+def compute_feqa_score(
+    questeval_metric: QuestEval,
+    source: str,
+    summary: str,
+    reference: str,
+) -> float:
+    """Compute the FEQA score for a single example using QuestEval."""
+    result = questeval_metric.corpus_questeval(
+        hypothesis=[summary],
+        sources=[source],
+        list_references=[[reference]] if reference is not None else None,
+    )
+    return float(result["ex_level_scores"][0])
+
+def process_json(
+    records: List[Dict[str, Any]],
+    tokenizer: BertTokenizer,
+    classifier: BertForSequenceClassification,
+    questeval_metric: QuestEval,
+) -> List[Dict[str, Any]]:
+    """Iterate over records and append FactCC and FEQA scores."""
+    for idx, item in enumerate(records):
+        source = item.get("text") or item.get("source")
+        reference = item.get("reference") or item.get("reference_summary")
+        before = item.get("generated_before") or item.get("summary_before") or item.get("generated_summary")
+        after = item.get("generated_after") or item.get("summary_after") or item.get("generated_finetuned")
+        if source is None or before is None or after is None:
+            raise KeyError(
+                f"Record {idx} is missing required keys: 'text', 'generated_before', 'generated_after'."
+            )
+        # Compute FactCC scores
+        item["factcc_before"] = compute_factcc_score(classifier, tokenizer, source, before)
+        item["factcc_after"] = compute_factcc_score(classifier, tokenizer, source, after)
+        # Compute FEQA scores via QuestEval.  Provide reference when available.
+        try:
+            feqa_b = compute_feqa_score(questeval_metric, source, before, reference)
+        except Exception:
+            feqa_b = 0.0
+        try:
+            feqa_a = compute_feqa_score(questeval_metric, source, after, reference)
+        except Exception:
+            feqa_a = 0.0
+        item["feqa_before"] = feqa_b
+        item["feqa_after"] = feqa_a
+    return records
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Compute FactCC and FEQA scores for summaries in a JSON file.")
+    parser.add_argument("--input_path", type=str, required=True, help="Path to the input JSON file.")
+    parser.add_argument(
+        "--output_path",
+        type=str,
+        default=None,
+        help=(
+            "Path to save the scored JSON.  Defaults to the input filename with "
+            "'_scored' appended before the extension."
+        ),
+    )
+    parser.add_argument(
+        "--use_cuda",
+        action="store_true",
+        help="Whether to run FactCC and QuestEval on CUDA if available.  By default, CPU is used.",
+    )
+    args = parser.parse_args()
+    # Determine output path
+    if args.output_path is None:
+        base, ext = os.path.splitext(args.input_path)
+        args.output_path = f"{base}_scored{ext}"
+    # Load input JSON
+    with open(args.input_path, "r", encoding="utf-8") as fin:
+        data = json.load(fin)
+    if not isinstance(data, list):
+        raise ValueError("Input JSON must be a list of records.")
+    # Load models
+    tokenizer, classifier, questeval_metric = load_models(use_cuda=args.use_cuda)
+    # Process and score
+    scored_data = process_json(data, tokenizer, classifier, questeval_metric)
+    # Write output
+    with open(args.output_path, "w", encoding="utf-8") as fout:
+        json.dump(scored_data, fout, indent=2, ensure_ascii=False)
+    print(f"Wrote scored records to {args.output_path}")
+
+if __name__ == "__main__":
+    main()
